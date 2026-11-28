@@ -1,6 +1,8 @@
 data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
 
 locals {
+  partition = data.aws_partition.current.partition
   common_tags = merge(
     {
       "open-ci-managed" = "true"
@@ -14,7 +16,7 @@ locals {
   vpc_id     = var.create_vpc ? aws_vpc.runners[0].id : var.existing_vpc_id
   subnet_ids = var.create_vpc ? [for s in values(aws_subnet.runners) : s.id] : var.existing_subnet_ids
   subnet_arns = var.create_vpc ? [for s in values(aws_subnet.runners) : s.arn] : [
-    for id in var.existing_subnet_ids : "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:subnet/${id}"
+    for id in var.existing_subnet_ids : "arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:subnet/${id}"
   ]
 }
 
@@ -180,10 +182,10 @@ data "aws_iam_policy_document" "byoc_permissions" {
   }
 
   statement {
-    sid       = "LaunchTaggedRunnerInstances"
+    sid       = "LaunchTaggedSpotRunnerInstancesWithImdsv2"
     effect    = "Allow"
     actions   = ["ec2:RunInstances"]
-    resources = ["arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*"]
+    resources = ["arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*"]
 
     condition {
       test     = "StringEquals"
@@ -196,34 +198,79 @@ data "aws_iam_policy_document" "byoc_permissions" {
       variable = "ec2:MetadataHttpTokens"
       values   = ["required"]
     }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:InstanceMarketType"
+      values   = ["spot"]
+    }
+
+    condition {
+      test     = "NumericEquals"
+      variable = "ec2:MetadataHttpPutResponseHopLimit"
+      values   = ["1"]
+    }
+
+    condition {
+      test     = "StringLike"
+      variable = "ec2:InstanceType"
+      values   = var.allowed_instance_types
+    }
   }
 
   statement {
-    sid       = "LaunchTaggedRunnerVolumes"
+    sid       = "LaunchTaggedEncryptedRunnerVolumes"
     effect    = "Allow"
     actions   = ["ec2:RunInstances"]
-    resources = ["arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*"]
+    resources = ["arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*"]
 
     condition {
       test     = "StringEquals"
       variable = "aws:RequestTag/open-ci-managed"
       values   = ["true"]
     }
+
+    condition {
+      test     = "Bool"
+      variable = "ec2:Encrypted"
+      values   = ["true"]
+    }
   }
 
   statement {
-    sid     = "UseRunnerNetworkAndImage"
+    sid       = "UseApprovedUbuntuImagesOnly"
+    effect    = "Allow"
+    actions   = ["ec2:RunInstances"]
+    resources = ["arn:${local.partition}:ec2:${var.aws_region}::image/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:Owner"
+      values   = ["099720109477"]
+    }
+  }
+
+  statement {
+    sid       = "UseRunnerSubnetsOnly"
+    effect    = "Allow"
+    actions   = ["ec2:RunInstances"]
+    resources = local.subnet_arns
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:Vpc"
+      values   = ["arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:vpc/${local.vpc_id}"]
+    }
+  }
+
+  statement {
+    sid     = "UseRunnerNetworkAndSecurityGroup"
     effect  = "Allow"
     actions = ["ec2:RunInstances"]
-    resources = concat(
-      [
-        "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
-        aws_security_group.runners.arn,
-        "arn:aws:ec2:${var.aws_region}::image/*",
-        "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:image/*",
-      ],
-      local.subnet_arns,
-    )
+    resources = [
+      "arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/*",
+      aws_security_group.runners.arn,
+    ]
   }
 
   statement {
@@ -231,8 +278,8 @@ data "aws_iam_policy_document" "byoc_permissions" {
     effect  = "Allow"
     actions = ["ec2:CreateTags"]
     resources = [
-      "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
-      "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+      "arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+      "arn:${local.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
     ]
 
     condition {
@@ -299,4 +346,120 @@ resource "aws_iam_policy" "byoc" {
 resource "aws_iam_role_policy_attachment" "byoc" {
   role       = aws_iam_role.byoc.name
   policy_arn = aws_iam_policy.byoc.arn
+}
+
+data "archive_file" "janitor" {
+  count       = var.enable_expiry_janitor ? 1 : 0
+  type        = "zip"
+  source_file = "${path.module}/janitor.py"
+  output_path = "${path.module}/.build/janitor.zip"
+}
+
+data "aws_iam_policy_document" "janitor_assume" {
+  count = var.enable_expiry_janitor ? 1 : 0
+
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "janitor" {
+  count = var.enable_expiry_janitor ? 1 : 0
+
+  statement {
+    sid       = "DescribeManagedInventory"
+    effect    = "Allow"
+    actions   = ["ec2:DescribeInstances", "ec2:DescribeVolumes"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "TerminateExpiredOpenCiResources"
+    effect    = "Allow"
+    actions   = ["ec2:TerminateInstances", "ec2:DeleteVolume"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/open-ci-managed"
+      values   = ["true"]
+    }
+  }
+
+  statement {
+    sid    = "CloudWatchLogs"
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogGroup",
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = ["arn:${local.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${var.name_prefix}-byoc-runner-janitor:*"]
+  }
+}
+
+resource "aws_iam_role" "janitor" {
+  count              = var.enable_expiry_janitor ? 1 : 0
+  name               = "${var.name_prefix}-byoc-runner-janitor"
+  description        = "Least-privilege role for the scheduled open-ci runner expiry janitor."
+  assume_role_policy = data.aws_iam_policy_document.janitor_assume[0].json
+  tags               = local.common_tags
+}
+
+resource "aws_iam_role_policy" "janitor" {
+  count  = var.enable_expiry_janitor ? 1 : 0
+  name   = "${var.name_prefix}-byoc-runner-janitor"
+  role   = aws_iam_role.janitor[0].id
+  policy = data.aws_iam_policy_document.janitor[0].json
+}
+
+resource "aws_lambda_function" "janitor" {
+  count            = var.enable_expiry_janitor ? 1 : 0
+  function_name    = "${var.name_prefix}-byoc-runner-janitor"
+  description      = "Hard-terminates open-ci-managed EC2 runners and detached volumes past their expiry or 40-minute ceiling."
+  role             = aws_iam_role.janitor[0].arn
+  runtime          = "python3.12"
+  architectures    = ["arm64"]
+  handler          = "janitor.handler"
+  filename         = data.archive_file.janitor[0].output_path
+  source_code_hash = data.archive_file.janitor[0].output_base64sha256
+  timeout          = 30
+  memory_size      = 128
+
+  environment {
+    variables = {
+      MAX_LIFETIME_SECONDS = tostring(var.max_runner_lifetime_seconds)
+    }
+  }
+
+  tags = local.common_tags
+}
+
+resource "aws_cloudwatch_event_rule" "janitor_schedule" {
+  count               = var.enable_expiry_janitor ? 1 : 0
+  name                = "${var.name_prefix}-byoc-runner-janitor-5m"
+  description         = "Invoke the open-ci runner expiry janitor every 5 minutes."
+  schedule_expression = "rate(5 minutes)"
+  tags                = local.common_tags
+}
+
+resource "aws_cloudwatch_event_target" "janitor" {
+  count = var.enable_expiry_janitor ? 1 : 0
+  rule  = aws_cloudwatch_event_rule.janitor_schedule[0].name
+  arn   = aws_lambda_function.janitor[0].arn
+}
+
+resource "aws_lambda_permission" "janitor_events" {
+  count         = var.enable_expiry_janitor ? 1 : 0
+  statement_id  = "AllowEventBridgeInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.janitor[0].function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.janitor_schedule[0].arn
 }
