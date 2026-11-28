@@ -188,7 +188,7 @@ pub(super) async fn unsupported_method(Path(method): Path<String>) -> CacheError
     CacheError::NotFound(format!("CacheService/{method} is not implemented"))
 }
 
-async fn authenticate(
+pub(super) async fn authenticate(
     state: &CacheState,
     headers: &HeaderMap,
 ) -> Result<RuntimeIdentity, CacheError> {
