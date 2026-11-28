@@ -4,6 +4,7 @@
 //! anything other than the cache RPCs must reach GitHub unchanged or `upload-artifact@v4` breaks.
 
 use crate::error::CacheError;
+use crate::http::twirp::authenticate;
 use crate::http::{CacheState, TWIRP_MAX_BODY_BYTES};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -24,6 +25,7 @@ pub(super) async fn forward(
     request: Request,
 ) -> Result<Response, CacheError> {
     let (parts, body) = request.into_parts();
+    authenticate(&state, &parts.headers).await?;
     let path = parts
         .uri
         .path_and_query()
