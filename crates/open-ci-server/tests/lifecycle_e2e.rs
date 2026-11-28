@@ -1347,3 +1347,136 @@ async fn warm_pool_webhook_ingests_in_progress_and_completed_and_wakes_reconcile
             && w.retire_reason.as_deref() == Some("job_completed")
     ));
 }
+
+fn seeded_api_worker(
+    name: &str,
+    admission_id: Option<&str>,
+    phase: WorkerPhase,
+    bootstrap_used: bool,
+    provider_instance_id: Option<&str>,
+    retire_reason: Option<&str>,
+    now: u64,
+) -> Worker {
+    Worker {
+        name: name.to_owned(),
+        pool_id: "api".to_owned(),
+        admission_id: admission_id.map(str::to_owned),
+        request_id: format!("req-{name}"),
+        provider: ProviderKind::Mock,
+        placement_index: 0,
+        region: "us-west1".to_owned(),
+        zone: "us-west1-a".to_owned(),
+        machine_type: "n2d-standard-2".to_owned(),
+        provider_instance_id: provider_instance_id.map(str::to_owned),
+        phase,
+        create_operation: None,
+        delete_operation: None,
+        delete_attempts: 0,
+        bootstrap_used,
+        runner_id: None,
+        job_id: None,
+        retire_reason: retire_reason.map(str::to_owned),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn orphaned_cancelled_run_worker_and_retiring_create_failed_never_starve_new_admission() {
+    let gh_state = Arc::new(Mutex::new(FakeGitHubState {
+        job_status: "queued".to_owned(),
+        ..FakeGitHubState::default()
+    }));
+    let gh_url = start_fake_github(Arc::clone(&gh_state)).await;
+    let Some(harness) = setup_e2e_harness_with(gh_url, |cfg| {
+        if let Some(pool) = cfg.pools.get_mut("api") {
+            pool.max_instances = 6;
+            pool.creates_per_tick = 4;
+            pool.min_idle_instances = 0;
+        }
+    })
+    .await
+    else {
+        return;
+    };
+
+    let now = harness.clock.now_unix();
+    let orphan_unscoped = seeded_api_worker(
+        "open-ci-api-orphan-unscoped",
+        None,
+        WorkerPhase::Live,
+        true,
+        Some("mock-orphan-1"),
+        None,
+        now,
+    );
+    let failed_new = seeded_api_worker(
+        "open-ci-api-failed-new",
+        Some("adm-new"),
+        WorkerPhase::Retiring,
+        false,
+        None,
+        Some("create_failed"),
+        now,
+    );
+    harness.mock.set_sync_launches(true).await;
+    harness
+        .mock
+        .inject_orphan(
+            CloudInstance {
+                provider_id: "mock-orphan-1".to_owned(),
+                name: orphan_unscoped.name.clone(),
+                pool_id: "api".to_owned(),
+                zone: "us-west1-a".to_owned(),
+                status: InstanceStatus::Running,
+            },
+            None,
+        )
+        .await;
+    assert!(harness.store.upsert_worker(&orphan_unscoped).await.is_ok());
+    assert!(harness.store.upsert_worker(&failed_new).await.is_ok());
+
+    let queued_job = open_ci_core::Job {
+        id: 777,
+        pool_id: "api".to_owned(),
+        repository: Some("acme/app".to_owned()),
+        admission_id: Some("adm-new".to_owned()),
+        run_id: Some(77),
+        status: open_ci_core::JobStatus::Queued,
+        conclusion: None,
+        runner_name: None,
+        runner_id: None,
+        checked_at: Some(now),
+        updated_at: now,
+    };
+    assert!(harness.store.upsert_job(&queued_job).await.is_ok());
+
+    let s1 = harness.cp.reconcile_once().await.ok();
+    assert!(matches!(s1, Some(s) if s.workers_created == 1));
+    let workers = harness
+        .store
+        .list_workers(Some("api"))
+        .await
+        .unwrap_or_default();
+    let replacement = workers.iter().find(|w| {
+        w.name != orphan_unscoped.name && w.name != failed_new.name && w.phase == WorkerPhase::Live
+    });
+    assert!(matches!(
+        replacement,
+        Some(w) if w.admission_id.as_deref() == Some("adm-new")
+    ));
+
+    harness.clock.advance(180);
+    let _ = harness.cp.reconcile_once().await;
+    let orphan_after = harness
+        .store
+        .get_worker(&orphan_unscoped.name)
+        .await
+        .ok()
+        .flatten();
+    assert!(matches!(
+        orphan_after,
+        Some(w) if matches!(w.phase, WorkerPhase::Retiring | WorkerPhase::Gone)
+            && w.retire_reason.as_deref() == Some("idle_expired")
+    ));
+}

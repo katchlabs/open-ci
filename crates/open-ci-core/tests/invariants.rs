@@ -14,8 +14,9 @@ use open_ci_core::models::{
     ProviderKind, Worker, WorkerPhase,
 };
 use open_ci_core::reconcile::{
-    LAUNCH_VISIBILITY_GRACE_SECONDS, RetireReason, evaluate_retirement, missing_instance_is_lost,
-    plan_scale_up, select_placement, transition_phase,
+    BOOTSTRAP_CLAIM_GRACE_MIN_SECONDS, LAUNCH_VISIBILITY_GRACE_SECONDS, RetireReason,
+    evaluate_retirement, missing_instance_is_lost, plan_scale_up, plan_scale_up_targets,
+    select_placement, transition_phase,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -757,4 +758,171 @@ fn admission_fails_closed_when_pool_max_total_instances_cannot_cover_run() {
                 && d.reason == AdmissionReason::LifetimeLimit
                 && d.runners.get("api").map(String::as_str) == Some("ubuntu-latest")
     ));
+}
+
+fn make_scoped_worker(
+    idx: usize,
+    admission_id: Option<&str>,
+    phase: WorkerPhase,
+    bootstrap_used: bool,
+) -> Worker {
+    Worker {
+        name: format!("open-ci-api-{idx}"),
+        pool_id: "api".to_owned(),
+        admission_id: admission_id.map(str::to_owned),
+        request_id: format!("req-{idx}"),
+        provider: ProviderKind::Mock,
+        placement_index: 0,
+        region: "us-west1".to_owned(),
+        zone: "us-west1-a".to_owned(),
+        machine_type: "n2d-standard-2".to_owned(),
+        provider_instance_id: Some(format!("mock-{idx}")),
+        phase,
+        create_operation: None,
+        delete_operation: None,
+        delete_attempts: 0,
+        bootstrap_used,
+        runner_id: None,
+        job_id: None,
+        retire_reason: None,
+        created_at: 10_000,
+        updated_at: 10_000,
+    }
+}
+
+fn make_queued_job(id: u64, admission_id: Option<&str>) -> Job {
+    Job {
+        id,
+        pool_id: "api".to_owned(),
+        repository: Some("acme/app".to_owned()),
+        admission_id: admission_id.map(str::to_owned),
+        run_id: Some(id),
+        status: JobStatus::Queued,
+        conclusion: None,
+        runner_name: None,
+        runner_id: None,
+        checked_at: Some(10_000),
+        updated_at: 10_000,
+    }
+}
+
+proptest! {
+    #[test]
+    fn scale_up_targets_isolates_admissions_and_ignores_retiring_workers(
+        unscoped_live in 0usize..4,
+        old_adm_live in 0usize..4,
+        new_adm_retiring in 0usize..4,
+        new_adm_live in 0usize..4,
+        new_adm_queued in 1usize..6,
+        min_idle in 0usize..3,
+    ) {
+        let mut cfg = sample_config(64, 32, 1_000);
+        let pool = cfg.pools.get_mut("api").ok_or_else(|| TestCaseError::fail("missing pool"))?;
+        pool.max_instances = 32;
+        pool.max_total_instances = Some(64);
+        pool.creates_per_tick = 16;
+        pool.min_idle_instances = min_idle;
+
+        let mut workers = Vec::new();
+        let mut next_idx = 0usize;
+        for _ in 0..unscoped_live {
+            workers.push(make_scoped_worker(next_idx, None, WorkerPhase::Live, true));
+            next_idx += 1;
+        }
+        for _ in 0..old_adm_live {
+            workers.push(make_scoped_worker(next_idx, Some("adm-old"), WorkerPhase::Live, true));
+            next_idx += 1;
+        }
+        for _ in 0..new_adm_retiring {
+            workers.push(make_scoped_worker(next_idx, Some("adm-new"), WorkerPhase::Retiring, false));
+            next_idx += 1;
+        }
+        for _ in 0..new_adm_live {
+            workers.push(make_scoped_worker(next_idx, Some("adm-new"), WorkerPhase::Live, false));
+            next_idx += 1;
+        }
+
+        let jobs: Vec<Job> = (1..=new_adm_queued)
+            .map(|i| make_queued_job(i as u64, Some("adm-new")))
+            .collect();
+
+        let targets = plan_scale_up_targets(pool, ControlMode::Active, &workers, &jobs, workers.len());
+        let expected_new = new_adm_queued.saturating_sub(new_adm_live);
+        let expected_warm = min_idle.saturating_sub(unscoped_live);
+        let active = workers.iter().filter(|w| w.phase.is_active()).count();
+        let cap = pool
+            .max_instances
+            .saturating_sub(active)
+            .min(pool.creates_per_tick);
+
+        prop_assert!(targets.len() <= cap);
+        let planned_new = targets.iter().filter(|t| t.as_deref() == Some("adm-new")).count();
+        let planned_warm = targets.iter().filter(|t| t.is_none()).count();
+        prop_assert_eq!(planned_new, expected_new.min(cap));
+        prop_assert_eq!(planned_warm, expected_warm.min(cap.saturating_sub(planned_new)));
+    }
+}
+
+#[test]
+fn bootstrapped_unassigned_retirement_preserves_warm_pool_and_reaps_ephemeral_and_scoped() {
+    let mut cfg = sample_config(32, 16, 500);
+    let pool = cfg.pools.get_mut("api").ok_or("missing pool").ok();
+    assert!(pool.is_some());
+    let Some(pool) = pool else {
+        return;
+    };
+    let created = 10_000;
+    let grace = pool
+        .job_poll_seconds
+        .saturating_mul(3)
+        .max(BOOTSTRAP_CLAIM_GRACE_MIN_SECONDS);
+    let deadline = created + pool.idle_seconds + grace;
+
+    pool.min_idle_instances = 0;
+    let ephemeral_unscoped = make_scoped_worker(1, None, WorkerPhase::Live, true);
+    assert_eq!(
+        evaluate_retirement(
+            pool,
+            &ephemeral_unscoped,
+            None,
+            ControlMode::Active,
+            deadline - 1
+        ),
+        None
+    );
+    assert_eq!(
+        evaluate_retirement(
+            pool,
+            &ephemeral_unscoped,
+            None,
+            ControlMode::Active,
+            deadline
+        ),
+        Some(RetireReason::IdleExpired)
+    );
+
+    pool.min_idle_instances = 1;
+    let warm_unscoped = make_scoped_worker(2, None, WorkerPhase::Live, true);
+    assert_eq!(
+        evaluate_retirement(
+            pool,
+            &warm_unscoped,
+            None,
+            ControlMode::Active,
+            deadline + 500
+        ),
+        None
+    );
+
+    let scoped_on_warm_pool = make_scoped_worker(3, Some("adm-1"), WorkerPhase::Live, true);
+    assert_eq!(
+        evaluate_retirement(
+            pool,
+            &scoped_on_warm_pool,
+            None,
+            ControlMode::Active,
+            deadline
+        ),
+        Some(RetireReason::IdleExpired)
+    );
 }
