@@ -212,6 +212,8 @@ mount --bind /dev "${MNT}/dev"
 mount --bind /dev/pts "${MNT}/dev/pts"
 
 log "installing guest base packages, toolchain, and kernel (${KERNEL_PACKAGE})"
+# Environment variables in this command expand inside the chrooted shell.
+# shellcheck disable=SC2016
 chroot "${MNT}" /usr/bin/env \
   DEBIAN_FRONTEND=noninteractive \
   KERNEL_PACKAGE="${KERNEL_PACKAGE}" \
@@ -452,6 +454,8 @@ StandardError=journal+console
 WantedBy=multi-user.target
 EOF
 
+# Environment variables in this command expand inside the chrooted shell.
+# shellcheck disable=SC2016
 chroot "${MNT}" /usr/bin/env \
   DEBIAN_FRONTEND=noninteractive \
   RUNNER_ARCH="${RUNNER_ARCH}" \
