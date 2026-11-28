@@ -83,6 +83,29 @@ variable "cache_retention_days" {
   default     = 14
 }
 
+variable "enable_expiry_janitor" {
+  description = "Deploy a scheduled in-account Lambda that hard-terminates open-ci-managed runners past their expiry or lifetime ceiling."
+  type        = bool
+  default     = true
+}
+
+variable "max_runner_lifetime_seconds" {
+  description = "Hard lifetime ceiling in seconds enforced by the expiry janitor (default 2400 = 40 minutes)."
+  type        = number
+  default     = 2400
+
+  validation {
+    condition     = var.max_runner_lifetime_seconds >= 300 && var.max_runner_lifetime_seconds <= 21600
+    error_message = "max_runner_lifetime_seconds must be between 300 and 21600."
+  }
+}
+
+variable "allowed_instance_types" {
+  description = "EC2 instance type patterns allowed for runner launches."
+  type        = list(string)
+  default     = ["c7*", "c8*", "m7*"]
+}
+
 variable "tags" {
   description = "Additional AWS tags merged onto created resources."
   type        = map(string)
