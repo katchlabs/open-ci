@@ -139,6 +139,8 @@ resource "aws_s3_bucket_lifecycle_configuration" "cache" {
     id     = "expire-old-cache-objects"
     status = "Enabled"
 
+    filter {}
+
     expiration {
       days = var.cache_retention_days
     }
