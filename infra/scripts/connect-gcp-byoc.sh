@@ -124,19 +124,26 @@ SA_ID="${NAME_PREFIX}-byoc"
 SA_EMAIL="${SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 ROLE_PREFIX="${NAME_PREFIX//-/_}"
 PROVISIONER_ROLE_ID="${ROLE_PREFIX}_byoc_provisioner"
+MUTATOR_ROLE_ID="${ROLE_PREFIX}_byoc_mutator"
+NETWORK_ROLE_ID="${ROLE_PREFIX}_byoc_network"
 CLEANER_ROLE_ID="${ROLE_PREFIX}_byoc_cleaner"
 RUNNER_TAG="${NAME_PREFIX}-runner"
+CACHE_TAG="${NAME_PREFIX}-cache"
 VPC_NAME="${NAME_PREFIX}-runners-vpc"
 SUBNET_NAME="${NAME_PREFIX}-runners-${REGION}"
 ROUTER_NAME="${NAME_PREFIX}-nat-router-${REGION}"
 NAT_NAME="${NAME_PREFIX}-nat-${REGION}"
 FW_NAME="${NAME_PREFIX}-deny-runner-ingress"
+CACHE_ALLOW_FW_NAME="${NAME_PREFIX}-allow-runner-to-cache"
 FW_PRIORITY=100
 CACHE_BUCKET="${PROJECT_ID}-${NAME_PREFIX}-cache-${REGION}"
 
-PROVISIONER_PERMS="compute.disks.create,compute.disks.get,compute.disks.list,compute.disks.setLabels,compute.disks.use,compute.images.get,compute.images.getFromFamily,compute.images.useReadOnly,compute.instances.create,compute.instances.get,compute.instances.list,compute.instances.setLabels,compute.instances.setMetadata,compute.instances.setTags,compute.networks.list,compute.regions.get,compute.subnetworks.list,compute.subnetworks.use,compute.subnetworks.useExternalIp,compute.zoneOperations.get,compute.zones.get"
+PROVISIONER_PERMS="compute.disks.get,compute.disks.list,compute.firewalls.get,compute.firewalls.list,compute.images.get,compute.images.getFromFamily,compute.images.useReadOnly,compute.instances.get,compute.instances.list,compute.networks.list,compute.regions.get,compute.routers.list,compute.subnetworks.list,compute.zoneOperations.get,compute.zones.get"
+MUTATOR_PERMS="compute.disks.create,compute.disks.setLabels,compute.disks.use,compute.instances.create,compute.instances.setLabels,compute.instances.setMetadata,compute.instances.setTags"
+NETWORK_PERMS="compute.subnetworks.useExternalIp,compute.subnetworks.use"
 CLEANER_PERMS="compute.disks.delete,compute.instances.delete"
-CLEANER_CONDITION="expression=resource.name.extract('/instances/{name}').startsWith('open-ci-') || resource.name.extract('/disks/{name}').startsWith('open-ci-'),title=OnlyOpenCiPrefixedResources,description=Restrict VM and disk deletion to open-ci-* ephemeral runners."
+INSTANCE_DISK_CONDITION="expression=(resource.type == 'compute.googleapis.com/Instance' && resource.name.extract('/instances/{name}').startsWith('${NAME_PREFIX}-')) || (resource.type == 'compute.googleapis.com/Disk' && resource.name.extract('/disks/{name}').startsWith('${NAME_PREFIX}-')),title=OnlyOpenCiPrefixedResources,description=Restrict VM and disk mutations and deletion to ${NAME_PREFIX}-* resources."
+SUBNETWORK_CONDITION="expression=resource.type == 'compute.googleapis.com/Subnetwork' && resource.name.extract('/subnetworks/{name}').startsWith('${NAME_PREFIX}-runners-'),title=OnlyOpenCiRunnerSubnetworks,description=Restrict subnetwork attachment to ${NAME_PREFIX}-runners-* subnetworks."
 
 printf '==> Enabling required GCP APIs in %s\n' "$PROJECT_ID"
 run_cmd gcloud services enable compute.googleapis.com iam.googleapis.com iamcredentials.googleapis.com --project="$PROJECT_ID" --quiet
@@ -156,36 +163,32 @@ run_cmd gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" \
   --role="roles/iam.serviceAccountTokenCreator" \
   --quiet >/dev/null
 
-printf '==> Ensuring least-privilege custom IAM roles (zero iam.serviceAccounts.actAs)\n'
-if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud iam roles describe "$PROVISIONER_ROLE_ID" --project="$PROJECT_ID" >/dev/null 2>&1; then
-  run_cmd gcloud iam roles create "$PROVISIONER_ROLE_ID" \
-    --project="$PROJECT_ID" \
-    --title="open-ci BYOC Runner Provisioner" \
-    --description="Least-privilege Compute Engine permissions without iam.serviceAccounts.actAs." \
-    --permissions="$PROVISIONER_PERMS" \
-    --stage=GA \
-    --quiet >/dev/null
-else
-  run_cmd gcloud iam roles update "$PROVISIONER_ROLE_ID" \
-    --project="$PROJECT_ID" \
-    --permissions="$PROVISIONER_PERMS" \
-    --quiet >/dev/null
-fi
+ensure_custom_role() {
+  local role_id="$1"
+  local title="$2"
+  local desc="$3"
+  local perms="$4"
+  if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud iam roles describe "$role_id" --project="$PROJECT_ID" >/dev/null 2>&1; then
+    run_cmd gcloud iam roles create "$role_id" \
+      --project="$PROJECT_ID" \
+      --title="$title" \
+      --description="$desc" \
+      --permissions="$perms" \
+      --stage=GA \
+      --quiet >/dev/null
+  else
+    run_cmd gcloud iam roles update "$role_id" \
+      --project="$PROJECT_ID" \
+      --permissions="$perms" \
+      --quiet >/dev/null
+  fi
+}
 
-if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud iam roles describe "$CLEANER_ROLE_ID" --project="$PROJECT_ID" >/dev/null 2>&1; then
-  run_cmd gcloud iam roles create "$CLEANER_ROLE_ID" \
-    --project="$PROJECT_ID" \
-    --title="open-ci BYOC Runner Cleaner" \
-    --description="Scoped delete permissions bound to open-ci-* ephemeral instances and disks." \
-    --permissions="$CLEANER_PERMS" \
-    --stage=GA \
-    --quiet >/dev/null
-else
-  run_cmd gcloud iam roles update "$CLEANER_ROLE_ID" \
-    --project="$PROJECT_ID" \
-    --permissions="$CLEANER_PERMS" \
-    --quiet >/dev/null
-fi
+printf '==> Ensuring least-privilege custom IAM roles (zero iam.serviceAccounts.actAs)\n'
+ensure_custom_role "$PROVISIONER_ROLE_ID" "open-ci BYOC Runner Discovery" "Read-only Compute Engine discovery permissions without iam.serviceAccounts.actAs." "$PROVISIONER_PERMS"
+ensure_custom_role "$MUTATOR_ROLE_ID" "open-ci BYOC Runner Mutator" "Scoped Compute Engine VM and disk creation/metadata permissions." "$MUTATOR_PERMS"
+ensure_custom_role "$NETWORK_ROLE_ID" "open-ci BYOC Runner Network" "Scoped subnetwork attachment permissions." "$NETWORK_PERMS"
+ensure_custom_role "$CLEANER_ROLE_ID" "open-ci BYOC Runner Cleaner" "Scoped delete permissions bound to ${NAME_PREFIX}-* ephemeral instances and disks." "$CLEANER_PERMS"
 
 run_cmd gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${SA_EMAIL}" \
@@ -195,8 +198,20 @@ run_cmd gcloud projects add-iam-policy-binding "$PROJECT_ID" \
 
 run_cmd gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${SA_EMAIL}" \
+  --role="projects/${PROJECT_ID}/roles/${MUTATOR_ROLE_ID}" \
+  --condition="$INSTANCE_DISK_CONDITION" \
+  --quiet >/dev/null
+
+run_cmd gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="projects/${PROJECT_ID}/roles/${NETWORK_ROLE_ID}" \
+  --condition="$SUBNETWORK_CONDITION" \
+  --quiet >/dev/null
+
+run_cmd gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:${SA_EMAIL}" \
   --role="projects/${PROJECT_ID}/roles/${CLEANER_ROLE_ID}" \
-  --condition="$CLEANER_CONDITION" \
+  --condition="$INSTANCE_DISK_CONDITION" \
   --quiet >/dev/null
 
 if [[ -n "$EXISTING_NETWORK" ]]; then
@@ -245,7 +260,7 @@ else
   fi
 fi
 
-printf '==> Ensuring deny-all-ingress firewall rule for runner tag (%s) at priority %s\n' "$RUNNER_TAG" "$FW_PRIORITY"
+printf '==> Ensuring deny-all-ingress firewall rule for runner and cache tags (%s, %s)\n' "$RUNNER_TAG" "$CACHE_TAG"
 if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud compute firewall-rules describe "$FW_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
   run_cmd gcloud compute firewall-rules create "$FW_NAME" \
     --project="$PROJECT_ID" \
@@ -255,14 +270,37 @@ if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud compute firewall-rules describe "$FW_NAME"
     --action=DENY \
     --rules=all \
     --source-ranges=0.0.0.0/0 \
-    --target-tags="$RUNNER_TAG" \
+    --target-tags="${RUNNER_TAG},${CACHE_TAG}" \
     --quiet >/dev/null
 else
   run_cmd gcloud compute firewall-rules update "$FW_NAME" \
     --project="$PROJECT_ID" \
     --priority="$FW_PRIORITY" \
+    --rules=all \
     --source-ranges=0.0.0.0/0 \
-    --target-tags="$RUNNER_TAG" \
+    --target-tags="${RUNNER_TAG},${CACHE_TAG}" \
+    --quiet >/dev/null
+fi
+
+printf '==> Ensuring in-VPC cache allow firewall rule (%s -> %s:8090)\n' "$SUBNET_CIDR" "$CACHE_TAG"
+if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud compute firewall-rules describe "$CACHE_ALLOW_FW_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+  run_cmd gcloud compute firewall-rules create "$CACHE_ALLOW_FW_NAME" \
+    --project="$PROJECT_ID" \
+    --network="$FINAL_NETWORK" \
+    --direction=INGRESS \
+    --priority=90 \
+    --action=ALLOW \
+    --rules=tcp:8090 \
+    --source-ranges="$SUBNET_CIDR" \
+    --target-tags="$CACHE_TAG" \
+    --quiet >/dev/null
+else
+  run_cmd gcloud compute firewall-rules update "$CACHE_ALLOW_FW_NAME" \
+    --project="$PROJECT_ID" \
+    --priority=90 \
+    --rules=tcp:8090 \
+    --source-ranges="$SUBNET_CIDR" \
+    --target-tags="$CACHE_TAG" \
     --quiet >/dev/null
 fi
 
@@ -277,10 +315,6 @@ if [[ "$ENABLE_CACHE_BUCKET" -eq 1 ]]; then
       --public-access-prevention \
       --quiet >/dev/null
   fi
-  run_cmd gcloud storage buckets add-iam-policy-binding "gs://${CACHE_BUCKET}" \
-    --member="serviceAccount:${SA_EMAIL}" \
-    --role="roles/storage.objectAdmin" \
-    --quiet >/dev/null
   CACHE_BUCKET_JSON="\"${CACHE_BUCKET}\""
 fi
 

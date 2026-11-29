@@ -16,6 +16,7 @@ use tokio::process::Command;
 const BOOTSTRAP_MAX_ATTEMPTS: usize = 16;
 const BOOTSTRAP_INITIAL_DELAY_MS: u64 = 250;
 const BOOTSTRAP_MAX_DELAY_MS: u64 = 2_000;
+const USAGE_TOKEN_HEADER: &str = "x-openci-usage-token";
 const NVME_WORK_DIR: &str = "/mnt/nvme/work";
 const NVME_TMP_DIR: &str = "/mnt/nvme/tmp";
 
@@ -24,7 +25,8 @@ struct AgentEnvelope {
     public_url: String,
     worker_name: String,
     bootstrap_token: String,
-    usage_token: String,
+    #[serde(default)]
+    usage_token: Option<String>,
     lifetime_seconds: u64,
     #[serde(default)]
     cache_url: Option<String>,
@@ -34,7 +36,7 @@ struct AgentEnvelope {
 /// executes the official GitHub Actions ephemeral runner as a non-root user,
 /// reports NIC bytes, and powers off the ephemeral VM on exit.
 pub async fn run_bootstrap(runner_dir: &Path) -> Result<()> {
-    scrub_cloud_init_user_data();
+    scrub_cloud_init_artifacts(Path::new("/var/lib/cloud"));
 
     let mut raw = String::new();
     std::io::stdin()
@@ -59,7 +61,7 @@ async fn execute_runner_lifecycle(
     env: &AgentEnvelope,
     runner_dir: &Path,
 ) -> Result<()> {
-    let jit_config = fetch_jit_config(client, env).await?;
+    let bootstrap = fetch_jit_config(client, env).await?;
     let run_script = runner_dir.join("run.sh");
     let timeout = Duration::from_secs(env.lifetime_seconds);
     let fallback_cache_url = std::env::var("OPEN_CI_CACHE_URL").ok();
@@ -67,13 +69,13 @@ async fn execute_runner_lifecycle(
         .filter(|_| redirect_runner_to_cache(runner_dir));
 
     if is_running_as_root() && std::env::var_os("OPEN_CI_AGENT_SKIP_IMDS_BLOCK").is_none() {
-        block_runner_imds_access(&runner_user()).await;
+        block_imds_access().await;
     }
 
     let mut cmd = build_runner_command(
         &run_script,
         runner_dir,
-        jit_config.trim(),
+        bootstrap.jit_config.trim(),
         cache_url.as_deref(),
     );
     let mut child = cmd
@@ -87,7 +89,7 @@ async fn execute_runner_lifecycle(
         let usage_url = format!("{}/v1/workers/{}/usage", env.public_url, env.worker_name);
         let _ = client
             .post(&usage_url)
-            .bearer_auth(&env.usage_token)
+            .bearer_auth(&bootstrap.usage_token)
             .json(&usage)
             .send()
             .await;
@@ -96,7 +98,12 @@ async fn execute_runner_lifecycle(
     Ok(())
 }
 
-async fn fetch_jit_config(client: &Client, env: &AgentEnvelope) -> Result<String> {
+struct BootstrapResponse {
+    jit_config: String,
+    usage_token: String,
+}
+
+async fn fetch_jit_config(client: &Client, env: &AgentEnvelope) -> Result<BootstrapResponse> {
     let boot_url = format!(
         "{}/v1/workers/{}/bootstrap",
         env.public_url.trim_end_matches('/'),
@@ -116,9 +123,19 @@ async fn fetch_jit_config(client: &Client, env: &AgentEnvelope) -> Result<String
             .await;
         match resp {
             Ok(r) if r.status().is_success() => {
+                let usage_token = r
+                    .headers()
+                    .get(USAGE_TOKEN_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+                    .or_else(|| env.usage_token.clone())
+                    .context("bootstrap response did not provide a usage token")?;
                 let jit = r.text().await.context("failed reading jit config")?;
                 ensure!(!jit.trim().is_empty(), "empty jit config received");
-                return Ok(jit);
+                return Ok(BootstrapResponse {
+                    jit_config: jit,
+                    usage_token,
+                });
             }
             Ok(r)
                 if attempt < BOOTSTRAP_MAX_ATTEMPTS
@@ -150,95 +167,72 @@ fn runner_user() -> String {
     std::env::var("OPEN_CI_RUNNER_USER").unwrap_or_else(|_| "runner".to_owned())
 }
 
-fn imds_block_iptables_rule_args(user: &str) -> Vec<String> {
+fn imds_block_rule_args(destination: &str) -> Vec<String> {
     vec![
         "-d".to_owned(),
-        "169.254.169.254/32".to_owned(),
-        "-m".to_owned(),
-        "owner".to_owned(),
-        "--uid-owner".to_owned(),
-        user.to_owned(),
+        destination.to_owned(),
         "-j".to_owned(),
         "REJECT".to_owned(),
     ]
 }
 
-fn resolve_uid_from_passwd(passwd: &str, user: &str) -> Option<u32> {
-    if let Ok(uid) = user.parse::<u32>() {
-        return Some(uid);
-    }
-    passwd.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        let name = fields.next()?;
-        let _pw = fields.next()?;
-        let uid = fields.next()?;
-        (name == user).then(|| uid.parse::<u32>().ok()).flatten()
-    })
+fn imds_block_nft_script() -> String {
+    "add table inet open_ci_imds\n\
+         add chain inet open_ci_imds output { type filter hook output priority 0; policy accept; }\n\
+         add rule inet open_ci_imds output ip daddr 169.254.169.254 reject\n\
+         add rule inet open_ci_imds output ip6 daddr fd00:ec2::254 reject\n"
+        .to_owned()
 }
 
-fn imds_block_nft_script(uid: u32) -> String {
-    format!(
-        "add table inet open_ci_imds\n\
-         add chain inet open_ci_imds output {{ type filter hook output priority 0; policy accept; }}\n\
-         add rule inet open_ci_imds output ip daddr 169.254.169.254 meta skuid {uid} reject\n"
-    )
-}
-
-async fn block_runner_imds_access(user: &str) {
-    let rule = imds_block_iptables_rule_args(user);
-    let check = Command::new("iptables")
+async fn install_imds_rule(command: &str, destination: &str) -> bool {
+    let rule = imds_block_rule_args(destination);
+    let check = Command::new(command)
         .arg("-C")
         .arg("OUTPUT")
         .args(&rule)
         .status()
         .await;
     if check.is_ok_and(|s| s.success()) {
-        return;
+        return true;
     }
 
-    let inserted = Command::new("iptables")
+    Command::new(command)
         .arg("-I")
         .arg("OUTPUT")
         .arg("1")
         .args(&rule)
         .status()
-        .await;
-    if inserted.is_ok_and(|s| s.success()) {
-        tracing::info!(
-            runner_user = user,
-            "blocked runner UID from IMDS 169.254.169.254 via iptables"
-        );
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+async fn block_imds_access() {
+    let ipv4 = install_imds_rule("iptables", "169.254.169.254/32").await;
+    let ipv6 = install_imds_rule("ip6tables", "fd00:ec2::254/128").await;
+    if ipv4 && ipv6 {
+        tracing::info!("blocked IPv4 and IPv6 instance metadata for all local users");
         return;
     }
 
-    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd")
-        && let Some(uid) = resolve_uid_from_passwd(&passwd, user)
-    {
-        let script = imds_block_nft_script(uid);
-        let child = Command::new("nft")
-            .arg("-f")
-            .arg("-")
-            .stdin(std::process::Stdio::piped())
-            .spawn();
-        if let Ok(mut proc) = child {
-            if let Some(mut stdin) = proc.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(script.as_bytes()).await;
-            }
-            if proc.wait().await.is_ok_and(|s| s.success()) {
-                tracing::info!(
-                    runner_user = user,
-                    uid,
-                    "blocked runner UID from IMDS 169.254.169.254 via nftables"
-                );
-                return;
-            }
+    let script = imds_block_nft_script();
+    let child = Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .spawn();
+    if let Ok(mut proc) = child {
+        if let Some(mut stdin) = proc.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(script.as_bytes()).await;
+        }
+        if proc.wait().await.is_ok_and(|s| s.success()) {
+            tracing::info!("blocked IPv4 and IPv6 instance metadata for all local users");
+            return;
         }
     }
 
     tracing::warn!(
-        runner_user = user,
-        "could not install iptables/nftables IMDS block; relying on cloud zero-IAM and IMDSv2"
+        "could not install complete IPv4/IPv6 IMDS block; relying on cloud zero-IAM and IMDSv2"
     );
 }
 
@@ -355,12 +349,25 @@ fn is_running_as_root() -> bool {
     false
 }
 
-fn scrub_cloud_init_user_data() {
-    for path in [
-        "/var/lib/cloud/instance/user-data.txt",
-        "/var/lib/cloud/instance/user-data.txt.i",
-    ] {
-        let _ = std::fs::remove_file(path);
+fn scrub_cloud_init_artifacts(root: &Path) {
+    for name in ["user-data.txt", "user-data.txt.i"] {
+        let _ = std::fs::remove_file(root.join("instance").join(name));
+    }
+    let Ok(instances) = std::fs::read_dir(root.join("instances")) else {
+        return;
+    };
+    for instance in instances.flatten() {
+        let Ok(scripts) = std::fs::read_dir(instance.path().join("scripts")) else {
+            continue;
+        };
+        for script in scripts.flatten() {
+            let path = script.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -401,6 +408,7 @@ fn read_linux_nic_bytes() -> Option<WorkerUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, routing::post};
     use std::collections::HashMap;
 
     fn sample_envelope(cache_url: Option<&str>) -> AgentEnvelope {
@@ -408,7 +416,7 @@ mod tests {
             public_url: "https://ci.example.com".to_owned(),
             worker_name: "w-1".to_owned(),
             bootstrap_token: "boot-tok".to_owned(),
-            usage_token: "usage-tok".to_owned(),
+            usage_token: Some("usage-tok".to_owned()),
             lifetime_seconds: 1800,
             cache_url: cache_url.map(str::to_owned),
         }
@@ -424,6 +432,49 @@ mod tests {
             r#"{"public_url":"https://ci.example.com","worker_name":"w-2","bootstrap_token":"b","usage_token":"u","lifetime_seconds":900,"cache_url":"http://10.0.0.5:8090","cache_token":"ignored"}"#,
         )?;
         assert_eq!(legacy.cache_url.as_deref(), Some("http://10.0.0.5:8090"));
+        Ok(())
+    }
+
+    #[test]
+    fn envelope_tolerates_usage_token_delivered_by_bootstrap_response() -> Result<()> {
+        let envelope: AgentEnvelope = serde_json::from_str(
+            r#"{"public_url":"https://ci.example.com","worker_name":"w-1","bootstrap_token":"b","lifetime_seconds":900}"#,
+        )?;
+        assert!(envelope.usage_token.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bootstrap_response_header_supplies_usage_token_with_legacy_fallback() -> Result<()> {
+        let app = Router::new()
+            .route(
+                "/v1/workers/w-1/bootstrap",
+                post(|| async { ([(USAGE_TOKEN_HEADER, "header-usage-token")], "jit-one") }),
+            )
+            .route(
+                "/v1/workers/w-legacy/bootstrap",
+                post(|| async { "jit-legacy" }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = Client::new();
+
+        let mut current = sample_envelope(None);
+        current.public_url = format!("http://{address}");
+        current.usage_token = None;
+        let response = fetch_jit_config(&client, &current).await?;
+        assert_eq!(response.jit_config, "jit-one");
+        assert_eq!(response.usage_token, "header-usage-token");
+
+        let mut legacy = sample_envelope(None);
+        legacy.public_url = format!("http://{address}");
+        legacy.worker_name = "w-legacy".to_owned();
+        let response = fetch_jit_config(&client, &legacy).await?;
+        assert_eq!(response.jit_config, "jit-legacy");
+        assert_eq!(response.usage_token, "usage-tok");
+
+        server.abort();
         Ok(())
     }
 
@@ -508,29 +559,35 @@ mod tests {
     }
 
     #[test]
-    fn imds_block_rule_targets_metadata_ip_and_resolves_runner_uid() {
-        let args = imds_block_iptables_rule_args("runner");
+    fn imds_block_rules_cover_ipv4_and_ipv6_for_every_uid() {
+        let args = imds_block_rule_args("169.254.169.254/32");
+        assert_eq!(args, vec!["-d", "169.254.169.254/32", "-j", "REJECT"]);
         assert_eq!(
-            args,
-            vec![
-                "-d",
-                "169.254.169.254/32",
-                "-m",
-                "owner",
-                "--uid-owner",
-                "runner",
-                "-j",
-                "REJECT"
-            ]
+            imds_block_rule_args("fd00:ec2::254/128"),
+            vec!["-d", "fd00:ec2::254/128", "-j", "REJECT"]
         );
+        let nft = imds_block_nft_script();
+        assert!(nft.contains("ip daddr 169.254.169.254 reject"));
+        assert!(nft.contains("ip6 daddr fd00:ec2::254 reject"));
+        assert!(!nft.contains("skuid"));
+    }
 
-        let passwd =
-            "root:x:0:0:root:/root:/bin/bash\nrunner:x:1001:1001::/home/runner:/bin/bash\n";
-        assert_eq!(resolve_uid_from_passwd(passwd, "runner"), Some(1001));
-        assert_eq!(resolve_uid_from_passwd(passwd, "2002"), Some(2002));
-        assert_eq!(resolve_uid_from_passwd(passwd, "missing"), None);
+    #[test]
+    fn scrubs_cloud_init_user_data_and_instance_scripts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let instance = root.path().join("instance");
+        let scripts = root.path().join("instances/i-1/scripts");
+        std::fs::create_dir_all(&instance)?;
+        std::fs::create_dir_all(&scripts)?;
+        std::fs::write(instance.join("user-data.txt"), "secret")?;
+        std::fs::write(instance.join("user-data.txt.i"), "secret")?;
+        std::fs::write(scripts.join("part-001"), "secret")?;
 
-        let nft = imds_block_nft_script(1001);
-        assert!(nft.contains("ip daddr 169.254.169.254 meta skuid 1001 reject"));
+        scrub_cloud_init_artifacts(root.path());
+
+        assert!(!instance.join("user-data.txt").exists());
+        assert!(!instance.join("user-data.txt.i").exists());
+        assert!(!scripts.join("part-001").exists());
+        Ok(())
     }
 }

@@ -638,10 +638,50 @@ async fn non_cache_twirp_calls_pass_through_to_github_results_service() -> TestR
         ..Options::default()
     })
     .await?;
-    let request = Request::builder()
+
+    // Unauthenticated, malformed, and disallowed-repo requests must be rejected before proxying.
+    let unauthed = Request::builder()
+        .method(Method::POST)
+        .uri("/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"report"}"#))?;
+    assert_eq!(
+        h.app.clone().oneshot(unauthed).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let bogus = Request::builder()
         .method(Method::POST)
         .uri("/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact")
         .header(header::AUTHORIZATION, "Bearer job-token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"report"}"#))?;
+    assert_eq!(
+        h.app.clone().oneshot(bogus).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let foreign_token = h.issuer.runtime_token(REPO + 1, PUSH_TO_MAIN)?;
+    let foreign = Request::builder()
+        .method(Method::POST)
+        .uri("/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact")
+        .header(header::AUTHORIZATION, format!("Bearer {foreign_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"report"}"#))?;
+    assert_eq!(
+        h.app.clone().oneshot(foreign).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        recorded.0.lock().map_err(|_| "lock")?.is_empty(),
+        "rejected passthrough requests must never reach upstream"
+    );
+
+    let valid_token = h.token(PUSH_TO_MAIN)?;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact")
+        .header(header::AUTHORIZATION, format!("Bearer {valid_token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"name":"report"}"#))?;
     let response = h.app.clone().oneshot(request).await?;
@@ -656,7 +696,7 @@ async fn non_cache_twirp_calls_pass_through_to_github_results_service() -> TestR
         calls,
         vec![ForwardedCall {
             method: "CreateArtifact".to_owned(),
-            authorization: Some("Bearer job-token".to_owned()),
+            authorization: Some(format!("Bearer {valid_token}")),
             body: r#"{"name":"report"}"#.to_owned(),
         }]
     );
