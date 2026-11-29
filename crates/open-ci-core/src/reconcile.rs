@@ -69,6 +69,18 @@ pub const fn missing_instance_is_lost(worker: &Worker, now_unix: u64) -> bool {
                 .saturating_add(LAUNCH_VISIBILITY_GRACE_SECONDS)
 }
 
+/// Minimum grace window after `idle_seconds` for a bootstrapped ephemeral or
+/// admission-scoped worker to claim a job and be observed by job polling.
+pub const BOOTSTRAP_CLAIM_GRACE_MIN_SECONDS: u64 = 60;
+
+/// Returns `true` when a worker can still claim an unassigned queued job.
+pub const fn worker_can_claim_job(worker: &Worker) -> bool {
+    matches!(
+        worker.phase,
+        WorkerPhase::Planned | WorkerPhase::Creating | WorkerPhase::Live
+    ) && worker.job_id.is_none()
+}
+
 /// Evaluates whether a live/creating worker must retire based on authoritative state.
 pub fn evaluate_retirement(
     pool: &PoolConfig,
@@ -89,7 +101,6 @@ pub fn evaluate_retirement(
         if job.status == JobStatus::Completed {
             return Some(RetireReason::JobCompleted);
         }
-        // Busy worker with an in-progress job retains its lifetime TTL even during drain.
         return None;
     }
 
@@ -99,6 +110,22 @@ pub fn evaluate_retirement(
 
     if !worker.bootstrap_used && now_unix >= worker.created_at.saturating_add(pool.idle_seconds) {
         return Some(RetireReason::IdleExpired);
+    }
+
+    let keep_warm_after_bootstrap =
+        worker.bootstrap_used && worker.admission_id.is_none() && pool.min_idle_instances > 0;
+    if worker.bootstrap_used && !keep_warm_after_bootstrap {
+        let claim_grace = pool
+            .job_poll_seconds
+            .saturating_mul(3)
+            .max(BOOTSTRAP_CLAIM_GRACE_MIN_SECONDS);
+        let orphan_deadline = worker
+            .created_at
+            .saturating_add(pool.idle_seconds)
+            .saturating_add(claim_grace);
+        if now_unix >= orphan_deadline {
+            return Some(RetireReason::IdleExpired);
+        }
     }
 
     None
@@ -141,13 +168,7 @@ pub fn is_placement_backed_off(
     backoffs: &[PlacementBackoff],
     now_unix: u64,
 ) -> bool {
-    let family = placement.machine_family();
-    backoffs.iter().any(|b| {
-        b.provider == placement.provider
-            && b.region == placement.region
-            && b.family == family
-            && b.retry_after > now_unix
-    })
+    backoffs.iter().any(|b| b.blocks(placement, now_unix))
 }
 
 /// Selects the next ready placement index according to pool weights, cheapest-first,
@@ -227,18 +248,80 @@ pub fn select_placement(
     None
 }
 
+/// Plans the admission scopes (`Some(admission_id)` or `None`) for each new worker
+/// to launch on the current tick, matching unassigned workers strictly within their
+/// own `admission_id` scope so orphaned or retiring workers never starve newer runs.
+pub fn plan_scale_up_targets(
+    pool: &PoolConfig,
+    mode: ControlMode,
+    workers: &[Worker],
+    jobs: &[Job],
+    total_launched: usize,
+) -> Vec<Option<String>> {
+    if !mode.allows_new_workers() {
+        return Vec::new();
+    }
+
+    let active_workers = workers.iter().filter(|w| w.phase.is_active()).count();
+    let cap = pool
+        .max_instances
+        .saturating_sub(active_workers)
+        .min(
+            pool.max_total_instances
+                .map_or(usize::MAX, |limit| limit.saturating_sub(total_launched)),
+        )
+        .min(pool.creates_per_tick);
+    if cap == 0 {
+        return Vec::new();
+    }
+
+    let mut unassigned_by_scope: BTreeMap<Option<&str>, usize> = BTreeMap::new();
+    for worker in workers.iter().filter(|w| worker_can_claim_job(w)) {
+        *unassigned_by_scope
+            .entry(worker.admission_id.as_deref())
+            .or_insert(0) += 1;
+    }
+
+    let mut queued_by_scope: BTreeMap<Option<&str>, usize> = BTreeMap::new();
+    for job in jobs.iter().filter(|j| j.status == JobStatus::Queued) {
+        *queued_by_scope
+            .entry(job.admission_id.as_deref())
+            .or_insert(0) += 1;
+    }
+
+    let mut targets = Vec::new();
+    for (scope, queued) in &queued_by_scope {
+        let available = unassigned_by_scope.get(scope).copied().unwrap_or(0);
+        let deficit = queued.saturating_sub(available);
+        for _ in 0..deficit {
+            if targets.len() >= cap {
+                return targets;
+            }
+            targets.push(scope.map(str::to_owned));
+        }
+    }
+
+    if pool.min_idle_instances > 0 {
+        let unscoped_available = unassigned_by_scope.get(&None).copied().unwrap_or(0);
+        let unscoped_queued = queued_by_scope.get(&None).copied().unwrap_or(0);
+        let unscoped_queue_deficit = unscoped_queued.saturating_sub(unscoped_available);
+        let unscoped_idle_deficit = pool.min_idle_instances.saturating_sub(unscoped_available);
+        let extra_warm = unscoped_idle_deficit.saturating_sub(unscoped_queue_deficit);
+        for _ in 0..extra_warm {
+            if targets.len() >= cap {
+                break;
+            }
+            targets.push(None);
+        }
+    }
+
+    targets
+}
+
 /// Counts queued jobs and unassigned active workers for scaling math.
 pub fn demand_summary(workers: &[Worker], jobs: &[Job]) -> (usize, usize, usize) {
     let active_workers = workers.iter().filter(|w| w.phase.is_active()).count();
-    let unassigned_workers = workers
-        .iter()
-        .filter(|w| {
-            matches!(
-                w.phase,
-                WorkerPhase::Planned | WorkerPhase::Creating | WorkerPhase::Live
-            ) && w.job_id.is_none()
-        })
-        .count();
+    let unassigned_workers = workers.iter().filter(|w| worker_can_claim_job(w)).count();
     let queued_jobs = jobs
         .iter()
         .filter(|j| j.status == JobStatus::Queued)

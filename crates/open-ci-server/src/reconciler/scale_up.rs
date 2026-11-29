@@ -6,11 +6,9 @@ use crate::{ControlPlane, ServerError};
 use futures_util::stream::{self, StreamExt};
 use open_ci_core::config::{Placement, PoolConfig};
 use open_ci_core::reconcile::{
-    RetireReason, demand_summary, plan_scale_up, select_placement, transition_phase,
+    RetireReason, plan_scale_up_targets, select_placement, transition_phase,
 };
-use open_ci_core::{
-    ControlEvent, ControlMode, Job, JobStatus, PlacementBackoff, Worker, WorkerPhase,
-};
+use open_ci_core::{ControlEvent, ControlMode, Job, PlacementBackoff, Worker, WorkerPhase};
 use open_ci_provider::{InstanceSpec, ProviderError};
 use uuid::Uuid;
 
@@ -46,27 +44,18 @@ impl ControlPlane {
     ) -> Result<(), ServerError> {
         let current_workers = self.store.list_workers(Some(pool_id)).await?;
         let total_launched = self.store.count_pool_workers(pool_id).await?;
-        let (active_workers, unassigned_workers, queued_jobs) =
-            demand_summary(&current_workers, latest_jobs);
-        let to_create = plan_scale_up(
-            pool,
-            mode,
-            active_workers,
-            total_launched,
-            queued_jobs,
-            unassigned_workers,
-        );
+        let launch_targets =
+            plan_scale_up_targets(pool, mode, &current_workers, latest_jobs, total_launched);
 
-        if to_create == 0 {
+        if launch_targets.is_empty() {
             return Ok(());
         }
 
         let backoffs = self.store.list_active_backoffs(now).await?;
         let mut cursor = self.store.get_routing_cursor(pool_id).await?;
-        let mut assigned_by_admission = count_unassigned_by_admission(&current_workers);
-        let mut planned = Vec::with_capacity(to_create);
+        let mut planned = Vec::with_capacity(launch_targets.len());
 
-        for _ in 0..to_create {
+        for admission_id in launch_targets {
             let Some(placement_idx) = select_placement(pool, &backoffs, &mut cursor, now) else {
                 break;
             };
@@ -74,10 +63,6 @@ impl ControlPlane {
                 break;
             };
             self.store.set_routing_cursor(pool_id, cursor).await?;
-            let admission_id = next_starved_admission(latest_jobs, &assigned_by_admission);
-            if let Some(ref adm) = admission_id {
-                *assigned_by_admission.entry(adm.clone()).or_insert(0) += 1;
-            }
 
             let short_id = &Uuid::new_v4().simple().to_string()[..12];
             let worker = Worker {
@@ -202,24 +187,27 @@ impl ControlPlane {
         err: &ProviderError,
         now: u64,
     ) {
-        let (duration, reason) = match err {
-            ProviderError::QuotaExceeded { .. } => (QUOTA_BACKOFF_SECONDS, "quota_exceeded"),
-            ProviderError::CapacityUnavailable { .. } => {
-                (CAPACITY_BACKOFF_SECONDS, "capacity_unavailable")
-            }
+        let backoff = match err {
+            ProviderError::QuotaExceeded { .. } => PlacementBackoff::regional(
+                placement,
+                now.saturating_add(QUOTA_BACKOFF_SECONDS),
+                "quota_exceeded",
+            ),
+            ProviderError::CapacityUnavailable { .. } => PlacementBackoff::zonal(
+                placement,
+                now.saturating_add(CAPACITY_BACKOFF_SECONDS),
+                "capacity_unavailable",
+            ),
             ProviderError::RateLimited {
                 retry_after_seconds,
-            } => (*retry_after_seconds, "rate_limited"),
+            } => PlacementBackoff::regional(
+                placement,
+                now.saturating_add(*retry_after_seconds),
+                "rate_limited",
+            ),
             _ => return,
         };
-        let retry_after = now.saturating_add(duration);
-        let backoff = PlacementBackoff {
-            provider: placement.provider,
-            region: placement.region.clone(),
-            family: placement.machine_family().to_owned(),
-            retry_after,
-            reason: reason.to_owned(),
-        };
+        let retry_after = backoff.retry_after;
         if self.store.upsert_backoff(&backoff).await.is_ok() {
             self.emit(ControlEvent::BackoffTriggered {
                 provider: backoff.provider,
@@ -229,39 +217,4 @@ impl ControlPlane {
             });
         }
     }
-}
-
-fn count_unassigned_by_admission(workers: &[Worker]) -> std::collections::BTreeMap<String, usize> {
-    let mut counts = std::collections::BTreeMap::new();
-    for worker in workers {
-        if worker.phase.is_active()
-            && worker.job_id.is_none()
-            && let Some(adm) = &worker.admission_id
-        {
-            *counts.entry(adm.clone()).or_insert(0) += 1;
-        }
-    }
-    counts
-}
-
-fn next_starved_admission(
-    latest_jobs: &[Job],
-    assigned_by_admission: &std::collections::BTreeMap<String, usize>,
-) -> Option<String> {
-    let mut queued_by_admission: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for job in latest_jobs {
-        if job.status == JobStatus::Queued
-            && let Some(adm) = job.admission_id.as_deref()
-        {
-            *queued_by_admission.entry(adm).or_insert(0) += 1;
-        }
-    }
-    for (adm, queued) in queued_by_admission {
-        let assigned = assigned_by_admission.get(adm).copied().unwrap_or(0);
-        if queued > assigned {
-            return Some(adm.to_owned());
-        }
-    }
-    None
 }

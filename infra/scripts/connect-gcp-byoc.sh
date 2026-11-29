@@ -110,9 +110,11 @@ fi
 
 run_cmd() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run]'
-    printf ' %q' "$@"
-    printf '\n'
+    {
+      printf '[dry-run]'
+      printf ' %q' "$@"
+      printf '\n'
+    } >&2
   else
     "$@"
   fi
@@ -133,11 +135,12 @@ ROUTER_NAME="${NAME_PREFIX}-nat-router-${REGION}"
 NAT_NAME="${NAME_PREFIX}-nat-${REGION}"
 FW_NAME="${NAME_PREFIX}-deny-runner-ingress"
 CACHE_ALLOW_FW_NAME="${NAME_PREFIX}-allow-runner-to-cache"
+FW_PRIORITY=100
 CACHE_BUCKET="${PROJECT_ID}-${NAME_PREFIX}-cache-${REGION}"
 
 PROVISIONER_PERMS="compute.disks.get,compute.disks.list,compute.firewalls.get,compute.firewalls.list,compute.images.get,compute.images.getFromFamily,compute.images.useReadOnly,compute.instances.get,compute.instances.list,compute.networks.list,compute.regions.get,compute.routers.list,compute.subnetworks.list,compute.zoneOperations.get,compute.zones.get"
 MUTATOR_PERMS="compute.disks.create,compute.disks.setLabels,compute.disks.use,compute.instances.create,compute.instances.setLabels,compute.instances.setMetadata,compute.instances.setTags"
-NETWORK_PERMS="compute.subnetworks.use,compute.subnetworks.useExternalIp"
+NETWORK_PERMS="compute.subnetworks.useExternalIp,compute.subnetworks.use"
 CLEANER_PERMS="compute.disks.delete,compute.instances.delete"
 INSTANCE_DISK_CONDITION="expression=(resource.type == 'compute.googleapis.com/Instance' && resource.name.extract('/instances/{name}').startsWith('${NAME_PREFIX}-')) || (resource.type == 'compute.googleapis.com/Disk' && resource.name.extract('/disks/{name}').startsWith('${NAME_PREFIX}-')),title=OnlyOpenCiPrefixedResources,description=Restrict VM and disk mutations and deletion to ${NAME_PREFIX}-* resources."
 SUBNETWORK_CONDITION="expression=resource.type == 'compute.googleapis.com/Subnetwork' && resource.name.extract('/subnetworks/{name}').startsWith('${NAME_PREFIX}-runners-'),title=OnlyOpenCiRunnerSubnetworks,description=Restrict subnetwork attachment to ${NAME_PREFIX}-runners-* subnetworks."
@@ -263,7 +266,7 @@ if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud compute firewall-rules describe "$FW_NAME"
     --project="$PROJECT_ID" \
     --network="$FINAL_NETWORK" \
     --direction=INGRESS \
-    --priority=100 \
+    --priority="$FW_PRIORITY" \
     --action=DENY \
     --rules=all \
     --source-ranges=0.0.0.0/0 \
@@ -272,7 +275,7 @@ if [[ "$DRY_RUN" -eq 1 ]] || ! gcloud compute firewall-rules describe "$FW_NAME"
 else
   run_cmd gcloud compute firewall-rules update "$FW_NAME" \
     --project="$PROJECT_ID" \
-    --priority=100 \
+    --priority="$FW_PRIORITY" \
     --rules=all \
     --source-ranges=0.0.0.0/0 \
     --target-tags="${RUNNER_TAG},${CACHE_TAG}" \

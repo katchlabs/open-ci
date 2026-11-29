@@ -112,7 +112,7 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 ```
 
-- **Tables:** `schema_migrations`, `control_state` (singleton row `id = 1`), `pool_state` (routing cursor & last discovery timestamp), `admissions` (unique on `(repository, run_id, run_attempt)`), `workers` (unique `request_id`, monotonic phase, `bootstrap_used` flag), `jobs`, `worker_usage`, `placement_backoffs` (primary key `(provider, region, family)`), and `audit_log`.
+- **Tables:** `schema_migrations`, `control_state` (singleton row `id = 1`), `pool_state` (routing cursor & last discovery timestamp), `admissions` (unique on `(repository, run_id, run_attempt)`), `workers` (unique `request_id`, monotonic phase, `bootstrap_used` flag), `jobs`, `worker_usage`, `placement_backoffs` (primary key `(provider, region, family)`, where `region` holds a region for regional backoffs or a zone for zonal stockouts), and `audit_log`.
 - **Single-writer fencing:** Opening `SqliteStore` acquires an exclusive `fs2` OS lock on `<database_path>.lock`, preventing two `open-ci serve` processes from writing the same database simultaneously.
 - **No permission TOCTOU:** The database file, lockfile, `-wal`, and `-shm` sidecars are pre-created and enforced with `0o600` permissions on Unix.
 - **Consistent online backups:** `open-ci backup --config ... --output ...` opens the live database read-only (`SQLITE_OPEN_READ_ONLY`) without colliding with the writer lockfile, runs SQLite's Online Backup API (`128` pages per step), writes to a `0o600` temporary file, and atomically renames it into place.
@@ -156,7 +156,7 @@ Each pool defines one or more `[[pools.<id>.placements]]` across GCP and/or AWS 
 
 ### Placement Selection (`open_ci_core::reconcile::select_placement`)
 
-1. **Filter active backoffs:** Any placement whose `(provider, region, machine_family)` has an unexpired backoff is skipped.
+1. **Filter active backoffs:** Any placement whose `(provider, region or zone, machine_family)` has an unexpired backoff is skipped.
 2. **Weighted provider selection:** If `provider_weights` is configured (e.g. `gcp = 1, aws = 1`), the durable `routing_cursor` distributes launches across ready providers proportional to weight.
 3. **Within-provider order:** If `prefer_cheapest = true`, selects the first ready placement in configured order (list cheapest placements first); otherwise round-robins across ready placements.
 
@@ -164,10 +164,10 @@ Each pool defines one or more `[[pools.<id>.placements]]` across GCP and/or AWS 
 
 When a cloud launch fails, provider errors are classified deterministically:
 - `ProviderError::QuotaExceeded` → 300-second regional `(provider, region, family)` backoff.
-- `ProviderError::CapacityUnavailable` (Spot stockout / `InsufficientInstanceCapacity` / `SpotMaxPriceTooLow` / `Unsupported` instance type in the AZ / `ZONE_RESOURCE_POOL_EXHAUSTED`) → 90-second backoff.
-- `ProviderError::RateLimited` → `retry_after_seconds` backoff (default 30s).
+- `ProviderError::CapacityUnavailable` (Spot stockout / `InsufficientInstanceCapacity` / `SpotMaxPriceTooLow` / `Unsupported` instance type in the AZ / `ZONE_RESOURCE_POOL_EXHAUSTED`) → 90-second zonal `(provider, zone, family)` backoff, so sibling zones in the same region (e.g. `us-central1-a` → `us-central1-b` → `us-central1-c`) stay selectable.
+- `ProviderError::RateLimited` → `retry_after_seconds` regional backoff (default 30s).
 
-The next reconciler tick immediately spills demand onto healthy regions, families, or the secondary cloud.
+The next reconciler tick immediately spills demand onto healthy zones, regions, families, or the secondary cloud.
 
 ### Monotonic Worker Phases
 
@@ -201,7 +201,7 @@ When `[cache]` is configured in `open-ci.toml` and `OPEN_CI_CACHE_SIGNING_KEY_FI
 4. Entries are immutable and keyed by `(repository_id, ref scope, version, key)`, exactly like GitHub: a job saves only into its writable ref (a PR writes `refs/pull/N/merge`, never `main`) and restores from its own ref first, then the read-only base/default refs; per ref it tries each key exact, then newest prefix. A duplicate save returns `409`.
 5. Every other Twirp call (for example `ArtifactService`, used by `upload-artifact@v4`) is forwarded unchanged to `cache.upstream_results_url` (`https://results-receiver.actions.githubusercontent.com` by default).
 6. Metadata lives in a `SQLite` index (`cache.index_path`). Archives stream through a pluggable `BlobStore` with an optional bounded RAM LRU tier (`cache.hot_cache_bytes`, `HotMemoryBlobStore` enforcing a unified committed + in-flight memory budget with lock-free concurrent reads):
-   - **`local`** — local disk/NVMe directory with atomic `0o600` writes and zero-copy `.manifest` block assembly (avoids rewriting multi-part uploads on commit while pinning block file descriptors during reads).
+   - **`local`** — local disk/NVMe directory with atomic `0o600` writes and zero-copy `.manifest` block assembly (avoids rewriting multi-part uploads on commit while pinning block file descriptors during reads). Nothing is `fsync`ed, so concurrent saves never queue behind an ext4 journal commit; format ephemeral NVMe cache disks journal-less with [`infra/scripts/setup-cache-nvme.sh`](../infra/scripts/setup-cache-nvme.sh) (see [`docs/cache.md`](cache.md)).
    - **`s3`** — native SigV4 S3 API (AWS S3, R2, MinIO). Credentials: `instance` (IMDSv2 role, default), `environment`, or `assume_role`. Staged blocks are joined server-side with multipart `UploadPartCopy`. Add an `AbortIncompleteMultipartUpload` bucket lifecycle rule so uploads interrupted by a crash are reclaimed. R2 requires equal-sized parts, which holds for the toolkit's uniform block size but not for clients that stage uneven blocks.
    - **`gcs`** — native GCS JSON API. Credentials: `metadata` (VM service account, default), `impersonate`, or `token_file`. Staged blocks are joined server-side with `compose`.
 7. Upload URLs accept bytes only while their reservation is live: after finalize (or once a reservation goes stale) every `PUT` is rejected, so a committed entry can never be rewritten. Block commits run to completion even if the client disconnects, block lists are capped at Azure's 50,000 blocks, and storage requests fail after 60 s without progress instead of hanging.
@@ -209,13 +209,13 @@ When `[cache]` is configured in `open-ci.toml` and `OPEN_CI_CACHE_SIGNING_KEY_FI
 
 ### Boot-Time Auto-NVMe & Kernel Tuning (`infra/packer`)
 
-Packer-built Ubuntu 24.04 images (`x64` and `arm64`) install `/usr/local/sbin/open-ci-setup-nvme.sh` as `open-ci-nvme.service` (`Before=docker.service`):
+Packer-built Ubuntu 24.04 images (`x64` and `arm64`) run [`infra/packer/scripts/tune-host.sh`](../infra/packer/scripts/tune-host.sh), which installs `/usr/local/sbin/open-ci-setup-nvme.sh` as `open-ci-nvme.service` (`Before=docker.service cloud-final.service google-startup-scripts.service`, so the GCE `startup-script` agent bootstrap never races the mount). The same script is the idempotent fallback for stock Ubuntu 24.04 VMs (`sudo tune-host.sh --now`):
 
 1. Resolves the root block device via `findmnt`/`lsblk` and explicitly excludes network-attached persistent volumes (`Elastic Block Store`, `PersistentDisk`, `Persistent Disk`, `Hyperdisk`, `nvme_card-pd`) and partitioned disks.
 2. Uses a single local NVMe drive or stripes 2+ local NVMe drives into `/dev/md0` RAID0 (`mdadm --chunk=256`). Under `OPEN_CI_NVME_PAGE_CACHE=auto` (default), hosts with `>= 14 GiB` RAM mount an XFS-backed 4K-sector `ext4` image sized to 85% of the NVMe volume for page-cache-accelerated I/O; smaller VMs mount direct `ext4` (`-O ^has_journal`, `noatime,nodiratime`).
 3. Mounts at `/mnt/nvme`, creates `/mnt/nvme/docker`, `/mnt/nvme/work`, `/mnt/nvme/tmp`, and rewrites `/etc/docker/daemon.json` to set `"data-root": "/mnt/nvme/docker"`.
 4. `open-ci agent bootstrap` probes `/mnt/nvme/work` and `/mnt/nvme/tmp` for writability and injects `RUNNER_WORKDIR=/mnt/nvme/work` and `TMPDIR=/mnt/nvme/tmp`.
-5. `/etc/sysctl.d/99-open-ci.conf` raises `fs.inotify.max_user_watches=524288`, `fs.inotify.max_user_instances=1024`, configures `fq` + `cubic` with 64 MiB max TCP buffers, and lowers `vm.swappiness=1`; Docker runs `overlay2` with BuildKit enabled and 10 concurrent pulls/pushes.
+5. `/etc/dpkg/dpkg.cfg.d/01-open-ci-speedup` sets `force-unsafe-io`; `/etc/sysctl.d/99-open-ci.conf` raises `fs.inotify.max_user_watches=524288`, `fs.inotify.max_user_instances=1024`, configures `fq` + `cubic` with 64 MiB max TCP buffers, and lowers `vm.swappiness=1`; Docker runs `overlay2` with BuildKit enabled and 10 concurrent pulls/pushes.
 
 ---
 
@@ -245,7 +245,7 @@ Keep bound to loopback (`127.0.0.1:8080`) or private VPN and block on the public
 | `GET` | `/api/v1/workers` | Active and historical workers (`?pool_id=<id>` optional filter). |
 | `GET` | `/api/v1/jobs` | Observed GitHub jobs and routing status (`?pool_id=<id>` optional filter). |
 | `GET` | `/api/v1/admissions` | Recent admission records (`?limit=<n>`, default 100, max 500). |
-| `GET` | `/api/v1/backoffs` | Currently active regional quota/capacity/rate-limit backoffs. |
+| `GET` | `/api/v1/backoffs` | Currently active regional quota/rate-limit and zonal capacity backoffs. |
 | `GET` | `/api/v1/audit` | Durable operator mutation audit log (`?limit=<n>`, default 100, max 500). |
 | `POST` | `/api/v1/control/mode` | Transition control mode (`active`, `fallback-only`, `draining`, `paused`) with `actor` and `reason` (max 256 bytes each). |
 | `POST` | `/api/v1/reconcile` | Trigger one immediate reconciliation pass and return `ReconcileSummary`. |
@@ -275,8 +275,10 @@ Runs via `open-ci cache --config /etc/open-ci/open-ci.toml` on private runner-re
 
 | Command | Purpose |
 | --- | --- |
-| `open-ci serve --config <path>` | Start the control plane HTTP server and background reconciler. |
-| `open-ci cache --config <path>` | Start the GitHub Actions v2 transparent cache server. |
+| `open-ci serve --config <path> [--with-cache]` | Start the control plane HTTP server and reconciler (optionally embedding the Actions v2 cache server in the same process). |
+| `open-ci cache --config <path>` | Start the standalone GitHub Actions v2 transparent cache server. |
+| `open-ci init --preset <gcp-spot\|aws-spot\|multi-cloud\|bare-metal\|hybrid> ...` | Generate a validated `open-ci.toml` from an opinionated preset (guaranteed to pass `open-ci validate`). |
+| `open-ci doctor --config <path> [--with-cache] [--json]` | Run offline preflight checks on config, secret files/permissions, SQLite/cache paths, and Cloud Hypervisor host readiness. |
 | `open-ci demo --listen <addr>` | Launch a zero-cloud local sandbox backed by `MockProvider`. |
 | `open-ci validate --config <path>` | Validate `open-ci.toml` offline and emit capacity bounds as JSON. |
 | `open-ci ctl [--url ...] [--token ...] <status\|set-mode\|reconcile>` | Operate a running control plane over `/api/v1/*`. |

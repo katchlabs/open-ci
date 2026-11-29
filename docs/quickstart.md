@@ -61,6 +61,8 @@ terraform apply \
   -var="domain=ci.example.com"
 ```
 
+The runner subnet (`open-ci-runners-<region>`), `open-ci-runner` deny-all-ingress firewall tag (priority `100`), and runner role (including `compute.subnetworks.useExternalIp`) match the `open-ci init` GCP presets, so runners egress directly over ephemeral external IPv4 without Cloud NAT data-processing fees or bandwidth caps while exposing zero inbound ports. Presets place each pool in `us-central1-a` → `us-central1-b` → `us-central1-c`; a Spot stockout backs off only the affected zone. For regions without an `-a` zone, pass `open-ci init --zone us-east1-b,us-east1-c,us-east1-d`.
+
 ### Path C: Multi-Cloud (`multi-cloud`)
 
 ```bash
@@ -113,7 +115,9 @@ tar -xzf open-ci-aarch64-unknown-linux-gnu.tar.gz -C dist/arm64
 
 ### 2.2 Build Hardened `x64` / `arm64` Ubuntu 24.04 Runner Images
 
-`infra/packer/ubuntu-runner.pkr.hcl` bakes the official pinned `actions/runner` archive (SHA-256 verified), `/usr/local/bin/open-ci`, Docker Engine with BuildKit + `overlay2`, sysctl inotify tuning (`fs.inotify.max_user_watches=524288`), and `open-ci-nvme.service` (`/usr/local/sbin/open-ci-setup-nvme.sh`) for automatic boot-time `ext4`/RAID0 mounting of local ephemeral NVMe SSDs.
+`infra/packer/ubuntu-runner.pkr.hcl` bakes the official pinned `actions/runner` archive (SHA-256 verified), `/usr/local/bin/open-ci`, Docker Engine with BuildKit + `overlay2`, and [`scripts/tune-host.sh`](../infra/packer/scripts/tune-host.sh) host tuning (`/etc/sysctl.d/99-open-ci.conf`, dpkg `force-unsafe-io`, and `open-ci-nvme.service` for boot-time page-cache `ext4`/RAID0 mounting of local ephemeral NVMe SSDs).
+
+> **GCP: Packer is optional.** `open-ci init` and the example configs default to public pre-baked images in project `open-ci-public-images`, readable by any authenticated principal (`roles/compute.imageUser` on `allAuthenticatedUsers`): `projects/open-ci-public-images/global/images/open-ci-ubuntu-2404-x64-v022-r1` and `…-arm64-v022-r1` (open-ci `v0.2.2`, `actions/runner` `v2.338.2`). Bake your own only to customize the image. Self-built GCP images are named `open-ci-ubuntu-2404-<arch>-v0-2-2-r2-338-2` in your project: point `gcp.image` and each placement `image` at them, and pass `-force` to `packer build` to rebuild the same versions.
 
 ```bash
 cd infra/packer
@@ -139,11 +143,30 @@ packer build \
   ubuntu-runner.pkr.hcl
 ```
 
-> **Note:** Look up the exact SHA-256 checksum for your `github_runner_version` (default `2.323.0`) on the [`actions/runner` releases page](https://github.com/actions/runner/releases).
+> **Note:** Look up the exact SHA-256 checksum for your `github_runner_version` (default `2.338.2`) on the [`actions/runner` releases page](https://github.com/actions/runner/releases).
+
+### 2.3 Stock Ubuntu 24.04 Fallback (Before Baking)
+
+If you boot a stock `ubuntu-2404-lts` VM (for example to benchmark before running Packer), apply the same tuning so local NVMe mounts as page-cache `ext4` instead of leaving work on the network boot disk. The script is idempotent and installs missing `xfsprogs`/`mdadm`:
+
+```bash
+git clone --depth 1 https://github.com/katchlabs/open-ci.git
+sudo ./open-ci/infra/packer/scripts/tune-host.sh --now
+findmnt /mnt/nvme && sysctl fs.inotify.max_user_watches
+```
+
+`--now` applies `/etc/sysctl.d/99-open-ci.conf` and mounts `/mnt/nvme` immediately; `open-ci-nvme.service` re-mounts it on every boot. Managed runners still need a baked image (the public default or your own), because the GCE `startup-script` runs `/usr/local/bin/open-ci agent bootstrap`.
 
 ---
 
 ## Step 3: Configure `open-ci.toml`, Secrets & Credential Broker
+
+> **Fast path (1-command controller install):** Run [`deploy/install.sh`](../deploy/install.sh) on Ubuntu/Debian to download the SHA-256-verified release binary, create system users and `0600` secrets, generate a validated `/etc/open-ci/open-ci.toml`, and install hardened systemd units in one step:
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/katchlabs/open-ci/main/deploy/install.sh \
+>   | sudo bash -s -- --preset gcp-spot --repo my-org/my-repo --gcp-project YOUR_GCP_PROJECT --domain ci.example.com --with-cache
+> ```
+> Or run `open-ci init` interactively on any terminal to walk through presets (`gcp-spot`, `aws-spot`, `multi-cloud`, `bare-metal`, `hybrid`). Manual step-by-step setup follows below.
 
 On the controller host (AWS: connect with `$(terraform output -raw ssm_session_command)`), install the binary to `/usr/local/bin/open-ci` and create dedicated system users (`open-ci` for the control plane and cache; `open-ci-broker` in group `open-ci` for credential rotation):
 
@@ -187,7 +210,16 @@ OPEN_CI_CACHE_SIGNING_KEY_FILE=/etc/open-ci/cache-signing-key
 
 ### 3.2 Write `/etc/open-ci/open-ci.toml`
 
-Start from [`config/open-ci.example.toml`](../config/open-ci.example.toml). Key choices:
+Generate a validated config in one command with `open-ci init` (presets: `gcp-spot`, `aws-spot`, `multi-cloud`, `bare-metal`, `hybrid`), or start from [`config/open-ci.example.toml`](../config/open-ci.example.toml):
+
+```bash
+open-ci init --preset gcp-spot --repo my-org/my-repo --gcp-project YOUR_GCP_PROJECT --public-url https://ci.example.com --with-cache --arm64 -o /etc/open-ci/open-ci.toml
+open-ci doctor --config /etc/open-ci/open-ci.toml --with-cache
+```
+
+For single-VM deployments you can also run the control plane and transparent cache in one process via `open-ci serve --config /etc/open-ci/open-ci.toml --with-cache` (or keep them as separate systemd units as shown in Step 4).
+
+Key choices:
 
 - **Scope:** Set `repository = "my-org/my-repo"` for one repo, OR org-wide:
   ```toml
